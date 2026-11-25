@@ -1,7 +1,7 @@
 import { useHost, useStore } from '@just-apps/app-kit'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { interrupt as interruptLine, type Line, type PermissionMode, userMessage } from '@just-apps/claude-code'
-import { canStop, type Commands, fromTranscript, initialSession, reduce, type SessionModel } from '@just-apps/claude-code'
+import { canStop, type Commands, fromTranscript, initialSession, type Prompt, promptsOf, reduce, type SessionModel } from '@just-apps/claude-code'
 import { parseUsage, SESSION_EXIT, SESSION_LINE, type SessionExit, type SessionLine } from '@just-apps/claude-code'
 import type { Attached } from './attachments'
 import { native } from './native/commands'
@@ -21,6 +21,21 @@ export interface StartOptions {
   mode?: PermissionMode
   effort?: string
 }
+
+/** A fork not started yet: it starts with its first message, as a copy of `from` up to `at` (all of it without). */
+export interface Fork {
+  from: string
+  at?: string
+  profileId: string
+  configDir: string
+  cwd: string
+  gitBranch?: string
+  title: string
+  updated: number
+}
+
+/** What a session holds until its next message: a rewind (or an edit's) resume point, or the fork it starts as. */
+export type Held = { kind: 'rewound' } | { kind: 'fork'; from: string }
 
 export interface Exit {
   code: number | null
@@ -56,6 +71,10 @@ function withPreviews(model: SessionModel, attachments: Attached[]) {
 }
 
 const without = (ids: string[], id: string) => ids.filter(i => i !== id)
+
+const omit = <T>(all: Record<string, T>, id: string) => Object.fromEntries(Object.entries(all).filter(([key]) => key !== id))
+
+const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
 
 /** How long a profile's listing waits for more turns to end before it re-reads its transcripts. */
 const RELIST_DELAY = 1000
@@ -103,6 +122,15 @@ export function useSessions() {
   const [sections] = useStore<Section[]>('sessions.sections', [])
   const [unread, setUnread] = useStore<string[]>('sessions.unread', [])
   const [selected, setSelected] = useStore<string>('sessions.selected', NEW)
+  // Where a session's next start resumes (`--resume-session-at`), after a rewind or an edit: until then its transcript
+  // still holds the turns that resume drops.
+  const [rewound, setRewound] = useStore<Record<string, string>>('sessions.rewound', {})
+  const [forks, setForks] = useStore<Record<string, Fork>>('sessions.forks', {})
+  // Their synchronous twins: a send right after a rewind must see it before React re-renders.
+  const held = useRef({ rewound, forks })
+  held.current = { rewound, forks }
+  // Forks started since launch: their first turn's end writes the title into their transcript.
+  const untitled = useRef(new Set<string>())
   // Per profile, the last `system/init`'s commands: a new session lists them before its own init.
   const [profileCommands, setProfileCommands] = useStore<Record<string, Commands>>('sessions.commands', {})
   // Synchronous twins of `running`: a second start must see the first before React re-renders.
@@ -128,7 +156,11 @@ export function useSessions() {
 
   const profileKey = profiles.map(p => `${p.id}=${p.configDir}`).join()
   const past = useMemo(() => mergeEntries(profiles.map(p => lists[p.id] ?? [])), [lists, profileKey])
-  const entries = useMemo(() => mergeEntries([started, past]), [started, past])
+  const forkEntries = useMemo(
+    () => Object.entries(forks).map(([id, f]): Entry => ({ id, profileId: f.profileId, configDir: f.configDir, cwd: f.cwd, gitBranch: f.gitBranch, title: f.title, updated: f.updated })),
+    [forks],
+  )
+  const entries = useMemo(() => mergeEntries([started, forkEntries, past]), [started, forkEntries, past])
   const entryOf = (id: string) => entries.find(e => e.id === id)
 
   const update = (id: string, f: (model: SessionModel) => SessionModel) =>
@@ -266,12 +298,27 @@ export function useSessions() {
     })
   }, [selected, running])
 
+  /** A session's transcript as it reads now: a fork not started yet reads its source's. */
+  function linesOf(id: string) {
+    const fork = held.current.forks[id]
+    const configDir = fork?.configDir ?? entryOf(id)?.configDir
+    if (!configDir) return Promise.reject(new Error(`no session ${id}`))
+    return call('read_transcript', { configDir, sessionId: fork?.from ?? id })
+  }
+
+  /** Where the session's conversation ends until its next message: a held rewind's or a fork's point. */
+  const leafOf = (id: string) => (held.current.forks[id] ? held.current.forks[id].at : held.current.rewound[id])
+
   const entry = entryOf(selected)
   useEffect(() => {
     if (!entry || models[selected]) return
     let current = true
-    call('read_transcript', { configDir: entry.configDir, sessionId: selected })
-      .then(lines => current && setModels(all => (all[selected] ? all : { ...all, [selected]: fromTranscript(lines) })))
+    linesOf(selected)
+      .then(lines => {
+        if (!current) return
+        const model = fromTranscript(lines, leafOf(selected))
+        setModels(all => (all[selected] ? all : { ...all, [selected]: model }))
+      })
       .catch(error => console.error(`[sessions] transcript of ${selected}:`, error))
     return () => {
       current = false
@@ -314,6 +361,9 @@ export function useSessions() {
       }
       if (message?.type === 'result') {
         const entry = entryOf(key)
+        const title = titles[key]
+        if (entry && title && untitled.current.delete(key))
+          call('set_session_title', { configDir: entry.configDir, sessionId: key, title }).catch(error => console.error(`[sessions] title of ${key}:`, error))
         const profile = entry && profiles.find(p => p.id === entry.profileId)
         if (profile) relist([profile], RELIST_DELAY)
         if (key !== selected && !unread.includes(key)) setUnread([...unread, key])
@@ -387,11 +437,36 @@ export function useSessions() {
     return id
   }
 
-  /** Starts the session's process with `--resume` unless it runs already. */
+  function setRewoundOf(id: string, at?: string) {
+    const next = at ? { ...held.current.rewound, [id]: at } : omit(held.current.rewound, id)
+    held.current = { ...held.current, rewound: next }
+    setRewound(next)
+  }
+
+  function setFork(id: string, fork?: Fork) {
+    const next = fork ? { ...held.current.forks, [id]: fork } : omit(held.current.forks, id)
+    held.current = { ...held.current, forks: next }
+    setForks(next)
+  }
+
+  /**
+   * Starts the session's process with `--resume` unless it runs already: at its held point (dropping the turns after it),
+   * and a fork as a new session id copying its source (`--fork-session`).
+   */
   async function resume(id: string, options: Flags = {}) {
     const target = entryOf(id)
     if (!target) throw new Error(`no session ${id}`)
-    await spawn(target, ['--resume', id], options)
+    if (live.current.has(id)) return
+    const fork = held.current.forks[id]
+    const at = leafOf(id)
+    const from = fork ? ['--resume', fork.from, '--fork-session', '--session-id', id] : ['--resume', id]
+    await spawn(target, [...from, ...(at ? ['--resume-session-at', at] : [])], options)
+    if (fork) {
+      // Listed from now on as any session started here, until its transcript lists it.
+      setStarted(all => [...all.filter(e => e.id !== id), { ...target, updated: Date.now() }])
+      untitled.current.add(id)
+      setFork(id)
+    } else if (at) setRewoundOf(id)
   }
 
   /** `options` apply only when this starts the process. */
@@ -417,6 +492,116 @@ export function useSessions() {
     await call('session_kill', { key: id })
   }
 
+  /** Ends a live process and waits for its exit: the next turn starts from the transcript. */
+  async function settle(id: string) {
+    if (!live.current.has(id)) return
+    await kill(id)
+    for (let waited = 0; live.current.has(id) && waited < 5000; waited += 100) await sleep(100)
+  }
+
+  /**
+   * The session's prompts as its transcript reads now, all of its active branch (a held rewind's dropped turns too:
+   * their files can still come back). Read again each time: a live session's turns carry no uuids until then.
+   */
+  async function promptsNow(id: string) {
+    const lines = await linesOf(id)
+    return { lines, prompts: promptsOf(lines) }
+  }
+
+  /** The prompt shown at `index` among the session's user turns. */
+  function promptAt(prompts: Prompt[], index: number) {
+    const prompt = prompts[index]
+    if (!prompt) throw new Error('That message is no longer in the transcript.')
+    return prompt
+  }
+
+  // Read now, not in the updater: a send right after clears the held point before React applies it.
+  function show(id: string, lines: string[]) {
+    const model = fromTranscript(lines, leafOf(id))
+    setModels(all => ({ ...all, [id]: model }))
+  }
+
+  /** Brings the files back to how they were when `prompt` was sent (`--rewind-files`). */
+  async function restoreFiles(id: string, prompt?: Prompt) {
+    const target = entryOf(id)
+    if (!target || !prompt?.checkpoint) throw new Error('Claude Code kept no file checkpoint for that point.')
+    return call('session_rewind_files', { configDir: target.configDir, cwd: target.cwd, sessionId: held.current.forks[id]?.from ?? id, messageId: prompt.id })
+  }
+
+  /** Whether the files can come back to how they were after the turn of the prompt at `index` (`after`), or before it. */
+  async function canRestore(id: string, index: number, after: boolean) {
+    const { prompts } = await promptsNow(id)
+    return Boolean(prompts[after ? index + 1 : index]?.checkpoint)
+  }
+
+  /**
+   * Drops the turns after the prompt at `index`: the next message continues from the end of its turn. A live process
+   * stops first. With `files`, the files go back to how they were then; the conversation's rewind waits for the next
+   * message (until then `unrewind` takes it back), the files' does not.
+   */
+  async function rewind(id: string, index: number, files = false) {
+    const { lines, prompts } = await promptsNow(id)
+    const { end } = promptAt(prompts, index)
+    if (!end) throw new Error('Claude Code resumes only after the last compaction.')
+    await settle(id)
+    if (files) await restoreFiles(id, prompts[index + 1])
+    if (held.current.forks[id]) setFork(id, { ...held.current.forks[id], at: end })
+    else setRewoundOf(id, end)
+    show(id, lines)
+  }
+
+  async function unrewind(id: string) {
+    setRewoundOf(id)
+    show(id, await linesOf(id))
+  }
+
+  /**
+   * Sends `text` in place of the prompt at `index`: the conversation resumes before it, so it and the turns after it
+   * drop. The first prompt has nothing before it: the new text starts a new session, and this one stays.
+   * Resolves to the session the message went to.
+   */
+  async function edit(id: string, index: number, text: string, options: Flags = {}, attachments: Attached[] = [], files = false) {
+    const target = entryOf(id)
+    if (!target) throw new Error(`no session ${id}`)
+    const { lines, prompts } = await promptsNow(id)
+    const prompt = promptAt(prompts, index)
+    if (prompt.first) return start({ profileId: target.profileId, cwd: target.cwd, text, attachments, ...options })
+    if (!prompt.before) throw new Error('Claude Code resumes only after the last compaction.')
+    await settle(id)
+    if (files) await restoreFiles(id, prompt)
+    if (held.current.forks[id]) setFork(id, { ...held.current.forks[id], at: prompt.before })
+    else setRewoundOf(id, prompt.before)
+    show(id, lines)
+    await send(id, text, options, attachments)
+    return id
+  }
+
+  /**
+   * A new session (same profile and folder) holding this one's conversation up to the end of the prompt at `index`'s
+   * turn, or all of it. It shows now and starts with its first message; the original stays as it is.
+   */
+  async function fork(id: string, index?: number) {
+    const target = entryOf(id)
+    if (!target) throw new Error(`no session ${id}`)
+    const { lines, prompts } = await promptsNow(id)
+    const at = index === undefined ? leafOf(id) : promptAt(prompts, index).end
+    if (index !== undefined && !at) throw new Error('Claude Code resumes only after the last compaction.')
+    const forkId = crypto.randomUUID()
+    const title = `${titleRef.current(id)} (fork)`
+    const from = held.current.forks[id]?.from ?? id
+    setFork(forkId, { from, at, profileId: target.profileId, configDir: target.configDir, cwd: target.cwd, gitBranch: target.gitBranch, title, updated: Date.now() })
+    setTitles({ ...titles, [forkId]: title })
+    setModels(all => ({ ...all, [forkId]: fromTranscript(lines, at) }))
+    select(forkId)
+    return forkId
+  }
+
+  const heldOf = (id: string): Held | undefined => {
+    const fork = forks[id]
+    if (fork) return { kind: 'fork', from: fork.from }
+    if (rewound[id]) return { kind: 'rewound' }
+  }
+
   /**
    * Carries a session on under another profile: its transcript is copied into that profile's config dir (the original
    * stays), and the next turn resumes there, on that account and its limits. A running process stops first.
@@ -425,10 +610,14 @@ export function useSessions() {
     const entry = entryOf(id)
     const profile = profiles.find(p => p.id === profileId)
     if (!entry || !profile || entry.profileId === profileId) return
-    if (live.current.has(id)) {
-      await kill(id)
-      for (let waited = 0; live.current.has(id) && waited < 5000; waited += 100) await new Promise(r => setTimeout(r, 100))
+    const fork = held.current.forks[id]
+    if (fork) {
+      // Not started yet: its source goes along, and it starts there.
+      await call('copy_session', { fromConfigDir: fork.configDir, toConfigDir: profile.configDir, sessionId: fork.from })
+      setFork(id, { ...fork, profileId, configDir: profile.configDir })
+      return relist([profile], RELIST_DELAY)
     }
+    await settle(id)
     await call('copy_session', { fromConfigDir: entry.configDir, toConfigDir: profile.configDir, sessionId: id })
     // Ahead of the listings: the copy is this session from now on.
     setStarted(all => [...all.filter(e => e.id !== id), { ...entry, profileId, configDir: profile.configDir, updated: Date.now() }])
@@ -503,6 +692,12 @@ export function useSessions() {
     interrupt,
     kill,
     continueUnder,
+    rewind,
+    unrewind,
+    edit,
+    fork,
+    canRestore,
+    heldOf,
     restart,
     dismiss,
     rename,

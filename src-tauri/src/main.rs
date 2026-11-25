@@ -35,6 +35,7 @@ fn main() {
             sessions::read_transcript,
             sessions::set_session_title,
             sessions::copy_session,
+            sessions::session_rewind_files,
         ])
         .build(tauri::generate_context!())
         .expect("error while building JustAIDesktop")

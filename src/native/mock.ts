@@ -1,5 +1,5 @@
 import type { PaneChange } from '@justanarthur/modo-ui-ai'
-import { AUTH_EXIT, AUTH_LINE, type AuthExit, type AuthLine, type AuthStatus, type ProfileInfo } from '@just-apps/claude-code'
+import { activeBranch, AUTH_EXIT, AUTH_LINE, type AuthExit, type AuthLine, type AuthStatus, type ProfileInfo } from '@just-apps/claude-code'
 import { SESSION_EXIT, SESSION_LINE, type SessionExit, type SessionLine, type SessionSummary } from '@just-apps/claude-code'
 import type { GitStatus } from './commands'
 import image from './fixtures/image.png.b64?raw'
@@ -51,39 +51,41 @@ const sessions: SessionSummary[] = [
   { id: 'a1f0c3d2-0000-4000-8000-000000000004', cwd: '/Users/you/notes', title: 'Summarize this week', updated: now - 72 * hour },
 ]
 
+/** A session of four prompts, as a transcript records them: linked by `parentUuid`, a file checkpoint per prompt, and a turn an edit dropped. */
 function transcript(sessionId: string) {
   const base = { isSidechain: false, userType: 'external', cwd: '/Users/you/projects/demo', sessionId, version: '2.1.325', gitBranch: 'main', entrypoint: 'cli' }
   const at = (s: number) => new Date(now - hour + s * 1000).toISOString()
+  const message = (id: string, content: object[], stop = 'end_turn') => ({ id, type: 'message', role: 'assistant', model: 'claude-sonnet-4-5', content, stop_reason: stop })
+  const user = (uuid: string, parentUuid: string | null, s: number, content: unknown) => ({ ...base, parentUuid, uuid, timestamp: at(s), type: 'user', message: { role: 'user', content } })
+  const reply = (uuid: string, parentUuid: string, s: number, text: string) => ({ ...base, parentUuid, uuid, timestamp: at(s), type: 'assistant', message: message(`msg_${uuid}`, [{ type: 'text', text }]) })
+  const snapshot = (messageId: string, s: number) => ({ type: 'file-history-snapshot', messageId, snapshot: { messageId, trackedFileBackups: {}, timestamp: at(s) }, isSnapshotUpdate: false })
   return [
     { type: 'queue-operation', operation: 'enqueue', timestamp: at(0), sessionId },
-    { ...base, parentUuid: null, uuid: 'u1', timestamp: at(0), type: 'user', message: { role: 'user', content: 'What does `bun run check` do here?' } },
+    snapshot('u1', 0),
+    user('u1', null, 0, 'What does `bun run check` do here?'),
+    { ...base, parentUuid: 'u1', uuid: 'a1', timestamp: at(2), type: 'assistant', message: message('msg_01', [{ type: 'tool_use', id: 'toolu_01', name: 'Read', input: { file_path: '/Users/you/projects/demo/package.json' } }], 'tool_use') },
     {
-      ...base,
-      parentUuid: 'u1',
-      uuid: 'a1',
-      timestamp: at(2),
-      type: 'assistant',
-      message: { id: 'msg_01', type: 'message', role: 'assistant', model: 'claude-sonnet-4-5', content: [{ type: 'tool_use', id: 'toolu_01', name: 'Read', input: { file_path: '/Users/you/projects/demo/package.json' } }], stop_reason: 'tool_use' },
-    },
-    {
-      ...base,
-      parentUuid: 'a1',
-      uuid: 'u2',
-      timestamp: at(3),
-      type: 'user',
-      message: { role: 'user', content: [{ tool_use_id: 'toolu_01', type: 'tool_result', content: '{ "scripts": { "check": "tsc -p . --noEmit" } }' }] },
+      ...user('u2', 'a1', 3, [{ tool_use_id: 'toolu_01', type: 'tool_result', content: '{ "scripts": { "check": "tsc -p . --noEmit" } }' }]),
       toolUseResult: { type: 'text', file: { filePath: '/Users/you/projects/demo/package.json', numLines: 1 } },
     },
-    {
-      ...base,
-      parentUuid: 'u2',
-      uuid: 'a2',
-      timestamp: at(5),
-      type: 'assistant',
-      message: { id: 'msg_02', type: 'message', role: 'assistant', model: 'claude-sonnet-4-5', content: [{ type: 'text', text: 'It typechecks the project with `tsc --noEmit`.' }], stop_reason: 'end_turn' },
-    },
+    reply('a2', 'u2', 5, 'It typechecks the project with `tsc --noEmit`.'),
+    snapshot('u3', 60),
+    user('u3', 'a2', 60, 'Add a `lint` script next to it.'),
+    { ...base, parentUuid: 'u3', uuid: 'a3', timestamp: at(62), type: 'assistant', message: message('msg_03', [{ type: 'tool_use', id: 'toolu_02', name: 'Edit', input: { file_path: '/Users/you/projects/demo/package.json', old_string: '"check": "tsc -p . --noEmit"', new_string: '"check": "tsc -p . --noEmit",\n    "lint": "eslint ."' } }], 'tool_use') },
+    user('r3', 'a3', 63, [{ tool_use_id: 'toolu_02', type: 'tool_result', content: 'The file /Users/you/projects/demo/package.json has been updated.' }]),
+    reply('a4', 'r3', 65, 'Added `lint`: it runs `eslint .`.'),
+    // An edit resumed at a4: this turn is off the active branch, and stays out of the view.
+    snapshot('u4-dropped', 120),
+    user('u4-dropped', 'a4', 120, 'Make it run prettier too.'),
+    reply('a5-dropped', 'u4-dropped', 122, 'Now `lint` runs eslint, then prettier.'),
+    snapshot('u4', 180),
+    user('u4', 'a4', 180, 'Run it with biome instead of eslint.'),
+    reply('a5', 'u4', 184, 'Switched `lint` to `biome check .` and removed the eslint config.'),
+    snapshot('u5', 240),
+    user('u5', 'a5', 240, 'Anything else to clean up before I commit?'),
+    reply('a6', 'u5', 246, 'Two things: `.eslintrc` is still in the repo, and the README mentions eslint. Want me to fix both?'),
     { type: 'custom-title', customTitle: 'What does bun run check do', sessionId },
-  ].map(entry => JSON.stringify(entry))
+  ]
 }
 
 const SUMMARY = `This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.
@@ -102,8 +104,9 @@ Summary:
 function compacted(sessionId: string) {
   const base = { isSidechain: false, userType: 'external', cwd: '/Users/you/projects/demo', sessionId, gitBranch: 'feat/dark-mode' }
   const at = (s: number) => new Date(now - 3 * hour + s * 1000).toISOString()
-  const reply = (uuid: string, s: number, text: string) => ({
+  const reply = (uuid: string, s: number, text: string, parentUuid: string) => ({
     ...base,
+    parentUuid,
     uuid,
     timestamp: at(s),
     type: 'assistant',
@@ -112,6 +115,7 @@ function compacted(sessionId: string) {
   return [
     {
       ...base,
+      parentUuid: null,
       uuid: 'u1',
       timestamp: at(0),
       type: 'user',
@@ -123,16 +127,16 @@ function compacted(sessionId: string) {
         ],
       },
     },
-    reply('a1', 4, 'I added a **Dark mode** switch under Appearance.'),
-    { ...base, uuid: 'u2', timestamp: at(10), type: 'user', message: { role: 'user', content: 'Now make it follow the system theme too.' } },
-    { ...base, uuid: 'u3', timestamp: at(12), type: 'user', message: { role: 'user', content: [{ type: 'text', text: '[Request interrupted by user]' }] } },
-    { ...base, uuid: 'u4', timestamp: at(20), type: 'user', message: { role: 'user', content: '<command-name>/compact</command-name>\n<command-message>compact</command-message>\n<command-args></command-args>' } },
-    { ...base, type: 'system', subtype: 'compact_boundary', content: 'Conversation compacted', uuid: 'b1', timestamp: at(30) },
-    { ...base, uuid: 'u5', timestamp: at(30), type: 'user', isCompactSummary: true, isVisibleInTranscriptOnly: true, message: { role: 'user', content: SUMMARY } },
-    { ...base, uuid: 'u6', timestamp: at(31), type: 'user', message: { role: 'user', content: '<local-command-stdout>Compacted </local-command-stdout>' } },
-    { ...base, uuid: 'u7', timestamp: at(40), type: 'user', message: { role: 'user', content: 'Where were we?' } },
-    reply('a2', 44, 'The switch is in place; next is wiring it to the theme store.'),
-  ].map(entry => JSON.stringify(entry))
+    reply('a1', 4, 'I added a **Dark mode** switch under Appearance.', 'u1'),
+    { ...base, parentUuid: 'a1', uuid: 'u2', timestamp: at(10), type: 'user', message: { role: 'user', content: 'Now make it follow the system theme too.' } },
+    { ...base, parentUuid: 'u2', uuid: 'u3', timestamp: at(12), type: 'user', message: { role: 'user', content: [{ type: 'text', text: '[Request interrupted by user]' }] } },
+    { ...base, parentUuid: 'u3', uuid: 'u4', timestamp: at(20), type: 'user', message: { role: 'user', content: '<command-name>/compact</command-name>\n<command-message>compact</command-message>\n<command-args></command-args>' } },
+    { ...base, type: 'system', subtype: 'compact_boundary', content: 'Conversation compacted', parentUuid: null, logicalParentUuid: 'u4', uuid: 'b1', timestamp: at(30) },
+    { ...base, parentUuid: 'b1', uuid: 'u5', timestamp: at(30), type: 'user', isCompactSummary: true, isVisibleInTranscriptOnly: true, message: { role: 'user', content: SUMMARY } },
+    { ...base, parentUuid: 'u5', uuid: 'u6', timestamp: at(31), type: 'user', message: { role: 'user', content: '<local-command-stdout>Compacted </local-command-stdout>' } },
+    { ...base, parentUuid: 'u6', uuid: 'u7', timestamp: at(40), type: 'user', message: { role: 'user', content: 'Where were we?' } },
+    reply('a2', 44, 'The switch is in place; next is wiring it to the theme store.', 'u7'),
+  ]
 }
 
 const mode = typeof location === 'undefined' ? null : new URLSearchParams(location.search).get('mock')
@@ -305,8 +309,32 @@ index 9e4b7a1..0000000
 ]
 let ahead = 1
 
+/** Every transcript the mock holds, by session id: the fixtures once read, and what live sessions append, as the CLI writes them. */
+const transcripts = new Map<string, Record<string, unknown>[]>()
+
+function entriesOf(sessionId: string) {
+  const known = transcripts.get(sessionId)
+  if (known) return known
+  const made = heavy ? linked(heavyTranscript(sessionId).map(line => JSON.parse(line))) : fixtureOf(sessionId)
+  transcripts.set(sessionId, made)
+  return made
+}
+
+function fixtureOf(sessionId: string) {
+  if (!sessions.some(s => s.id === sessionId)) throw new Error(`No conversation found with session ID: ${sessionId}`)
+  return sessionId === sessions[1].id ? compacted(sessionId) : transcript(sessionId)
+}
+
+/** Entries in a row, each linked to the one before, as the CLI files a conversation without branches. */
+const linked = (entries: Record<string, unknown>[]) => entries.map((e, i) => ({ ...e, parentUuid: i ? entries[i - 1].uuid : null }))
+
+const lastMessage = (entries: Record<string, unknown>[]) =>
+  entries.findLast(e => (e.type === 'user' || e.type === 'assistant') && typeof e.uuid === 'string')?.uuid as string | undefined
+
 interface Run {
   session: string
+  /** The message the next entry links to. */
+  parent?: string
   turns: number
   timers: ReturnType<typeof setTimeout>[]
   bypass: boolean
@@ -317,10 +345,13 @@ interface Run {
 
 const live = new Map<string, Run>()
 
+// Each replay renames the fixture's tool ids: a session resumed (or forked) replays the same lines again.
+let replays = 0
+
 function replay(key: string, script: string[], emit: Context['emit'], spread: number) {
   const run = live.get(key)
   if (!run) return
-  const turn = run.turns
+  const turn = ++replays
   script.forEach((line, i) => {
     const timer = setTimeout(() => {
       // Each turn replays the same fixture: its tool ids would repeat in one transcript.
@@ -328,10 +359,25 @@ function replay(key: string, script: string[], emit: Context['emit'], spread: nu
         .replaceAll(fixtureSession, run.session)
         .replace(/toolu_\w+/g, id => `${id}_${turn}`)
         .replace(/"permissionMode":"\w+"/, `"permissionMode":"${run.mode}"`)
+        // Each turn replays the same lines: a transcript's uuids are its own.
+        .replace(/"uuid":"[^"]+"/, () => `"uuid":"${crypto.randomUUID()}"`)
+      record(run, JSON.parse(fresh))
       emit(SESSION_LINE, { key, line: fresh } satisfies SessionLine)
     }, ((i + 1) * spread) / script.length)
     run.timers.push(timer)
   })
+}
+
+/** What the CLI files of a stream line in the transcript: a message of the main thread, linked to the one before, or a compaction's boundary. */
+function record(run: Run, line: Record<string, unknown>) {
+  const entries = transcripts.get(run.session)
+  if (!entries || typeof line.uuid !== 'string' || line.parent_tool_use_id) return
+  const boundary = line.type === 'system' && line.subtype === 'compact_boundary'
+  if (line.type !== 'user' && line.type !== 'assistant' && !boundary) return
+  const { parent_tool_use_id: _, session_id: __, ...rest } = line
+  const links = boundary ? { parentUuid: null, logicalParentUuid: run.parent } : { parentUuid: run.parent ?? null }
+  entries.push({ ...rest, ...links, sessionId: run.session, timestamp: new Date().toISOString(), isSidechain: false })
+  run.parent = line.uuid
 }
 
 const result = (run: Run, error?: string) => ({
@@ -521,6 +567,8 @@ export const mockCommands = {
 
   set_session_title({ sessionId, title }: { configDir: string; sessionId: string; title: string }) {
     const session = sessions.find(s => s.id === sessionId)
+    const entries = transcripts.get(sessionId)
+    if (!session && entries) return void entries.push({ type: 'custom-title', customTitle: title, sessionId })
     if (!session) throw new Error(`no transcript for session ${sessionId}`)
     // An e2e test reads the titles written by defining this array first.
     ;(globalThis as { titleWrites?: { sessionId: string; title: string }[] }).titleWrites?.push({ sessionId, title })
@@ -531,9 +579,34 @@ export const mockCommands = {
     claude()
     if (live.has(key)) throw new Error(`session ${key} is already running`)
     const bypass = args.includes('--allow-dangerously-skip-permissions') || args.includes('--dangerously-skip-permissions')
-    const at = args.indexOf('--permission-mode')
-    live.set(key, { session: crypto.randomUUID(), turns: 0, timers: [], bypass, mode: at === -1 ? 'default' : args[at + 1], asked: new Map() })
+    const flag = (name: string) => (args.includes(name) ? args[args.indexOf(name) + 1] : undefined)
+    const resumed = flag('--resume')
+    const at = flag('--resume-session-at')
+    const session = (args.includes('--fork-session') ? flag('--session-id') : resumed) ?? flag('--session-id') ?? key
+    // As the CLI: a truncating resume keeps the transcript and links the next turn to `at`; a fork copies the branch to its new id.
+    const source = resumed ? entriesOf(resumed) : []
+    if (at && !source.some(e => e.uuid === at)) {
+      setTimeout(() => emit(SESSION_EXIT, { key, code: 1, stderr: `No message found with message.uuid of: ${at}` } satisfies SessionExit), 100)
+      return
+    }
+    if (session !== resumed) {
+      const kept = resumed ? activeBranch(source.map(e => JSON.stringify(e)), at).map(line => ({ ...JSON.parse(line), sessionId: session })) : []
+      transcripts.set(session, kept)
+    }
+    const parent = at ?? lastMessage(transcripts.get(session) ?? [])
+    live.set(key, { session, parent, turns: 0, timers: [], bypass, mode: flag('--permission-mode') ?? 'default', asked: new Map() })
     replay(key, startup, emit, 300)
+  },
+
+  session_rewind_files({ sessionId, messageId }: { configDir: string; cwd: string; sessionId: string; messageId: string }) {
+    claude()
+    const entries = entriesOf(sessionId)
+    if (!entries.some(e => e.type === 'user' && e.uuid === messageId))
+      throw new Error(`--rewind-files requires a user message UUID, but ${messageId} is not a user message in this session`)
+    if (!entries.some(e => e.type === 'file-history-snapshot' && e.messageId === messageId)) throw new Error('No file checkpoint found for this message.')
+    // The work tree goes back with it: the changes since stop showing.
+    changes = changes.filter(c => c.staged)
+    return `Files rewound to state at message ${messageId}`
   },
 
   session_write({ key, line }: { key: string; line: string }, { emit }: Context) {
@@ -565,6 +638,10 @@ export const mockCommands = {
     }
     if (message.type === 'control_response') return answered(key, run, message.response, emit)
     if (message.type !== 'user') return
+    // The CLI files the prompt with a file checkpoint (on for every session the app starts).
+    const uuid = crypto.randomUUID()
+    transcripts.get(run.session)?.push({ type: 'file-history-snapshot', messageId: uuid, snapshot: { messageId: uuid, trackedFileBackups: {} } })
+    record(run, { ...message, uuid })
     const { content } = message.message
     const text: string = typeof content === 'string' ? content : content.map((b: { text?: string }) => b.text ?? '').join('\n')
     const kinds = [...text.matchAll(/mock:(\w+)/g)].map(m => m[1])
@@ -594,9 +671,9 @@ export const mockCommands = {
     (heavy ? heavySessions(configDir) : sessions).slice(0, limit),
 
   read_transcript({ sessionId }: { configDir: string; sessionId: string }) {
-    if (heavy) return heavyTranscript(sessionId)
-    if (!sessions.some(s => s.id === sessionId)) throw new Error(`no transcript for session ${sessionId}`)
-    return sessionId === sessions[1].id ? compacted(sessionId) : transcript(sessionId)
+    if (heavy && !transcripts.has(sessionId)) return heavyTranscript(sessionId)
+    if (!transcripts.has(sessionId) && !sessions.some(s => s.id === sessionId)) throw new Error(`no transcript for session ${sessionId}`)
+    return entriesOf(sessionId).map(entry => JSON.stringify(entry))
   },
 
   git_status({ cwd }: { cwd: string }): GitStatus {

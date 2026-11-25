@@ -81,6 +81,8 @@ export const SHORTCUTS: ShortcutGroup[] = [
     shortcuts: [
       { label: 'New session', keys: ['⌘N'] },
       { label: 'Search sessions and commands', keys: ['⌘K'] },
+      { label: 'Back to the session before', keys: ['⌘['], keywords: ['history', 'previous'] },
+      { label: 'Forward again', keys: ['⌘]'], keywords: ['history', 'next'] },
     ],
   },
   {

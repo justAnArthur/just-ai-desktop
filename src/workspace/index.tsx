@@ -14,7 +14,8 @@ import { initialSession, type SessionModel } from '@just-apps/claude-code'
 import type { Attached } from '../attachments'
 import { plural } from '../panes'
 import { ago, basename, type Entry, groupSessions, inboxOf, projectsOf, statusOf } from '../sessions'
-import { type Exit, NEW, type Sessions, useSessions } from '../use-sessions'
+import { type Exit, type Held, NEW, type Sessions, useSessions } from '../use-sessions'
+import { noVisits, step, type Visits, visit } from '../visits'
 import { useUpdate } from '../use-update'
 import { attach, Skipped } from './attach'
 import { NewSession, type Target } from './new-session'
@@ -25,6 +26,9 @@ import { PANE_TABS, type PaneTab, SessionPane } from './side-pane'
 import { SignInDialog, type SignInTarget } from './sign-in'
 import { useSame, useStable } from './stable'
 import { PendingPrompt, SessionTranscript } from './transcript-view'
+
+/** The palette's row for forking the session shown. */
+const FORK_CHAT: Command = { name: 'Fork chat', description: 'A copy of this conversation, as a new session', kind: 'command' }
 
 /** Rows a sidebar group lists before its Show more. */
 const GROUP_ROWS = 5
@@ -135,13 +139,16 @@ const SessionComposer = memo(function SessionComposer({ cwd, branch, profile, pr
 interface SessionMenuProps {
   canRename: boolean
   running: boolean
-  actions: { onRename: () => void; onShortcuts: () => void; onKill: () => void }
+  /** Why the chat can't be forked now; unset when it can. Omitted, no Fork row. */
+  fork?: { blocked?: string }
+  actions: { onRename: () => void; onShortcuts: () => void; onKill: () => void; onFork: () => void }
 }
 
 // Memoized: the title bar's menu stays put while the session streams.
-const SessionMenu = memo(function SessionMenu({ canRename, running, actions }: SessionMenuProps) {
+const SessionMenu = memo(function SessionMenu({ canRename, running, fork, actions }: SessionMenuProps) {
   const More = useIcon('more-horizontal')
   const Pencil = useIcon('pencil')
+  const Fork = useIcon('git-fork')
   const Keyboard = useIcon('command')
   const Stop = useIcon('square')
   return (
@@ -155,12 +162,45 @@ const SessionMenu = memo(function SessionMenu({ canRename, running, actions }: S
       />
       <DropdownContent align="end" sideOffset={4} className="w-60 min-w-0">
         {canRename && <MenuItem index={0} icon={Pencil} label="Rename" onSelect={actions.onRename} />}
-        <MenuItem index={1} icon={Keyboard} label="Keyboard shortcuts" onSelect={actions.onShortcuts} />
-        {running && <MenuItem index={2} icon={Stop} label="End the claude process" onSelect={actions.onKill} />}
+        {fork && <MenuItem index={1} icon={Fork} label="Fork chat" disabled={Boolean(fork.blocked)} onSelect={actions.onFork} />}
+        <MenuItem index={2} icon={Keyboard} label="Keyboard shortcuts" onSelect={actions.onShortcuts} />
+        {running && <MenuItem index={3} icon={Stop} label="End the claude process" onSelect={actions.onKill} />}
       </DropdownContent>
     </DropdownMenu>
   )
 })
+
+/** Why a session's prompts can't be edited, rewound or forked now. */
+const blockedOf = (busy: boolean) => (busy ? 'Stop the reply first' : undefined)
+
+/** Forks the chat, all of it or up to a prompt's turn, and says so. */
+function forkChat(sessions: Sessions, id: string, index?: number) {
+  sessions
+    .fork(id, index)
+    .then(() => toast.success({ title: 'Forked', description: 'The copy opens here and starts with your next message; the original stays as it was.' }))
+    .catch(error => toast.error({ title: 'Couldn’t fork the chat', description: String(error) }))
+}
+
+/** What waits on the next message, over the composer: the rewind (with Undo) or the fork it starts. */
+function HeldNotice({ held, onUndo }: { held?: Held; onUndo: () => void }) {
+  const row = 'flex min-h-7 items-center gap-3 text-caption text-muted-foreground'
+  if (held?.kind === 'rewound')
+    return (
+      <div className={row}>
+        <span className="min-w-0 flex-1">Rewound: your next message continues from here, and the turns after it leave the chat.</span>
+        <Button variant="ghost" size="compact" onClick={onUndo}>
+          Undo
+        </Button>
+      </div>
+    )
+  if (held?.kind === 'fork')
+    return (
+      <div className={row}>
+        <span className="min-w-0 flex-1">A fork: it starts as a chat of its own with your next message; the original stays as it was.</span>
+      </div>
+    )
+  return null
+}
 
 interface SessionViewProps {
   sessions: Sessions
@@ -234,6 +274,8 @@ function SessionView({ sessions, entry, profile, model, exit, run, onRunChange, 
   // Kept while unchanged: the composer is memoized, and a new list each render would re-render it with every line.
   const profiles = useSame(sessions.profiles, (a, b) => JSON.stringify(a) === JSON.stringify(b))
 
+  const held = sessions.heldOf(id)
+
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
       {missing && <NotInstalled className="mx-auto max-w-lg" onCheck={() => sessions.dismiss(id)} />}
@@ -271,6 +313,10 @@ function SessionView({ sessions, entry, profile, model, exit, run, onRunChange, 
         <Skipped reasons={skipped} />
         {model.refused && <p className="m-0 text-caption text-destructive">Claude Code refused: {model.refused}</p>}
         {turnError && <p className="m-0 line-clamp-3 text-caption text-destructive">The turn failed: {turnError}</p>}
+        <HeldNotice
+          held={held}
+          onUndo={() => sessions.unrewind(id).catch(error => toast.error({ title: 'Couldn’t undo the rewind', description: String(error) }))}
+        />
         <SessionComposer
           key={id}
           cwd={entry.cwd}
@@ -319,6 +365,17 @@ export default function Workspace() {
   // Profiles are the app's settings: ⌘, the menu's Settings… (`app://open-settings`), the sidebar's Settings row, the palette.
   const openProfiles = () => setView('profiles')
   useCommand({ id: 'session.new', title: 'New session', shortcut: 'Mod+N', run: () => show(NEW) })
+  // Back and forward through the sessions shown, as a browser's history.
+  const [visits, setVisits] = useState<Visits>(noVisits)
+  useEffect(() => setVisits(v => visit(v, selected)), [selected])
+  const go = (by: -1 | 1) => {
+    const next = step(visits, by, id => id === NEW || entries.some(e => e.id === id))
+    if (!next) return
+    setVisits(next)
+    show(next.ids[next.at])
+  }
+  useCommand({ id: 'session.back', title: 'Back', shortcut: 'Mod+[', run: () => go(-1) })
+  useCommand({ id: 'session.forward', title: 'Forward', shortcut: 'Mod+]', run: () => go(1) })
   useCommand({ id: 'app.settings', title: 'Profiles', shortcut: 'Mod+,', run: openProfiles })
   useEffect(() => host.on('app://open-settings', openProfiles), [host])
   // Escape leaves Profiles as its back arrow does, unless a dialog or menu over it takes the key.
@@ -374,6 +431,7 @@ export default function Workspace() {
 
   const onPick = (item: PaletteItem) => {
     if (item.kind === 'session') show(item.id)
+    if (item.kind === 'command' && item.name === FORK_CHAT.name && entry) forkChat(sessions, entry.id)
     if (item.kind === 'shortcuts') setShortcutsOpen(true)
     if (item.kind === 'profiles' || item.kind === 'settings') openProfiles()
     if (item.kind === 'new-session') newSession({ cwd: item.project, profileId: item.profile })
@@ -388,7 +446,10 @@ export default function Workspace() {
     onRename: () => entry && setRenaming(entry.id),
     onShortcuts: () => setShortcutsOpen(true),
     onKill: () => entry && sessions.kill(entry.id),
+    onFork: () => entry && forkChat(sessions, entry.id),
   })
+  const forkBlocked = entry && model ? blockedOf(Boolean(running) && (model.status === 'running' || model.status === 'waiting')) : undefined
+  const canFork = Boolean(entry && model?.turns.some(t => t.kind === 'user'))
 
   const sidebar = useStable({
     onPinnedOrderChange: sessions.reorderPinned,
@@ -476,7 +537,7 @@ export default function Workspace() {
             sessions={[...all.filter(s => !sessions.archived.includes(s.id)), ...grouped.archived]}
             projects={projects}
             profiles={profiles}
-            commands={[]}
+            commands={canFork && !forkBlocked ? [FORK_CHAT] : []}
             panes={PANE_TABS}
             settings={[]}
             searchTranscripts={false}
@@ -487,7 +548,7 @@ export default function Workspace() {
             onOpenChange={setPaletteOpen}
             trigger={null}
           />
-          <SessionMenu canRename={Boolean(entry)} running={Boolean(running)} actions={menu} />
+          <SessionMenu canRename={Boolean(entry)} running={Boolean(running)} fork={canFork ? { blocked: forkBlocked } : undefined} actions={menu} />
         </>
       }
       left={
