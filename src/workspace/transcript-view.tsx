@@ -1,6 +1,6 @@
 import { Button, Code, Diff, Markdown } from '@justanarthur/modo-ui'
 import { AgentPrompt, Transcript } from '@justanarthur/modo-ui-ai'
-import { memo, type ReactNode, useMemo, useState } from 'react'
+import { createContext, memo, type ReactNode, useContext, useMemo, useState } from 'react'
 import { allow, answer, deny, type PermissionUpdate, setPermissionMode } from '@just-apps/claude-code'
 import type { CompactItem, Item, Pending, SessionModel, TextItem, Todo, ToolCall, UserItem } from '@just-apps/claude-code'
 import { duration, isAgent, plural, subjectOf, summarize, toolLabel } from '../panes'
@@ -185,14 +185,90 @@ const AssistantTurn = memo(function AssistantTurn({ items, streaming, live }: As
 },
 (a, b) => a.streaming === b.streaming && a.live === b.live && sameItems(a.items, b.items))
 
+/** What a prompt's actions can do: each one's reason it can't, or nothing when it can. */
+export interface PromptState {
+  /** Its place among the user's prompts. */
+  index: number
+  first: boolean
+  edit?: string
+  rewind?: string
+  fork?: string
+}
+
+const BEFORE_COMPACTION = 'Before the last compaction: Claude Code can’t resume there'
+
+/**
+ * Per prompt, which of edit, rewind and fork can run, as Claude Code resumes: only after the last compaction, so a
+ * turn ending before it has nowhere to resume at, nor can a prompt before it be edited (but the first, as a new chat).
+ * Rewinding to the latest turn changes nothing.
+ */
+export function promptStates(items: Item[]) {
+  const compacted = items.findLastIndex(i => i.kind === 'compact')
+  const at = items.flatMap((item, k) => (item.kind === 'user' ? [k] : []))
+  return new Map(
+    at.map((k, index): [string, PromptState] => {
+      const ends = (at[index + 1] ?? items.length) > compacted
+      const last = index === at.length - 1
+      return [
+        items[k].id,
+        {
+          index,
+          first: index === 0,
+          edit: index === 0 || k > compacted ? undefined : BEFORE_COMPACTION,
+          rewind: last ? 'This is the latest turn' : ends ? undefined : BEFORE_COMPACTION,
+          fork: ends ? undefined : BEFORE_COMPACTION,
+        },
+      ]
+    }),
+  )
+}
+
+/** A session's prompt actions, for each user turn of its transcript. */
+export interface PromptActions {
+  /** Why none can run now: a turn is running. */
+  blocked?: string
+  /** The prompt whose text is back in the composer. */
+  editing?: string
+  onEdit: (item: UserItem, state: PromptState) => void
+  onRewind: (state: PromptState) => void
+  onFork: (state: PromptState) => void
+}
+
+const Actions = createContext<{ actions?: PromptActions; states: Map<string, PromptState> }>({ states: new Map() })
+
+/** The DOM id of a prompt's turn: the outline and Alt+↑/↓ scroll to it. */
+export const promptDomId = (id: string) => `prompt-${id}`
+
 const UserTurn = memo(function UserTurn({ item }: { item: UserItem }) {
+  const { actions, states } = useContext(Actions)
+  const state = states.get(item.id)
   // `src` (an image's thumbnail) is read by the kit's Attachment from its next release; this one shows the chip alone.
   const chips = item.attachments.map((a, i) => {
     const props = { kind: a.kind, name: a.name, src: a.src }
     return <Transcript.Attachment key={i} {...props} />
   })
+  const why = (reason?: string) => actions?.blocked ?? reason
   return (
-    <Transcript.User attachments={chips.length ? chips : undefined}>
+    <Transcript.User
+      id={promptDomId(item.id)}
+      editing={actions?.editing === item.id}
+      attachments={chips.length ? chips : undefined}
+      actions={
+        actions &&
+        state && (
+          <>
+            <Transcript.Action
+              icon="pencil"
+              label={state.first ? 'Edit, as a new chat' : 'Edit'}
+              disabledReason={why(state.edit)}
+              onClick={() => actions.onEdit(item, state)}
+            />
+            <Transcript.Action icon="rotate-ccw" label="Rewind to here" disabledReason={why(state.rewind)} onClick={() => actions.onRewind(state)} />
+            <Transcript.Action icon="git-fork" label="Fork from here" disabledReason={why(state.fork)} onClick={() => actions.onFork(state)} />
+          </>
+        )
+      }
+    >
       <span className="whitespace-pre-wrap">{item.text}</span>
     </Transcript.User>
   )
@@ -257,7 +333,10 @@ const Block = memo(function Block({ groups, streaming, live }: BlockProps) {
 },
 (a, b) => a.streaming === b.streaming && a.live === b.live && sameGroups(a.groups, b.groups))
 
-export function SessionTranscript({ model, footer }: { model: SessionModel; footer?: ReactNode }) {
+/** A prompt's line in the outline. */
+const outlineTitle = (text: string) => text.split('\n').find(Boolean)?.slice(0, 80) || 'Attachments'
+
+export function SessionTranscript({ model, footer, actions }: { model: SessionModel; footer?: ReactNode; actions?: PromptActions }) {
   const draft: TextItem[] = model.draft ? [{ kind: 'text', id: 'draft', text: model.draft }] : []
   const groups = turns([...model.turns, ...draft])
   const running = model.status === 'running'
@@ -276,8 +355,14 @@ export function SessionTranscript({ model, footer }: { model: SessionModel; foot
   // Only while the session works: a stopped session's list would keep turning its in-progress spinner.
   const tasks = busy && model.todos.length > 0 && <Transcript.TaskList items={model.todos} />
   const last = groups.at(-1)?.[0]
+  // Unchanged while the turns hold the same prompts: a stream line must not re-render every user turn.
+  const promptKey = model.turns.flatMap(t => (t.kind === 'user' || t.kind === 'compact' ? [t.id] : [])).join('\n')
+  const states = useMemo(() => promptStates(model.turns), [promptKey])
+  const context = useMemo(() => ({ actions, states }), [actions, states])
+  const prompts = groups.slice(start).flatMap(([item]) => (item.kind === 'user' ? [{ id: promptDomId(item.id), title: outlineTitle(item.text) }] : []))
   return (
-    <Transcript className="select-text" footer={tasks || footer ? <>{tasks}{footer}</> : undefined}>
+    <Actions.Provider value={context}>
+    <Transcript className="select-text" prompts={prompts} footer={tasks || footer ? <>{tasks}{footer}</> : undefined}>
       {start > 0 && (
         <Button variant="ghost" size="compact" className="self-center" onClick={() => setFirst(groups[tailStart(groups.slice(0, start), TAIL_ITEMS)][0].id)}>
           Show earlier turns
@@ -289,6 +374,7 @@ export function SessionTranscript({ model, footer }: { model: SessionModel; foot
       })}
       {running && (!last || standalone(last)) && <Transcript.Working label={model.compacting ? 'Compacting the conversation' : undefined} />}
     </Transcript>
+    </Actions.Provider>
   )
 }
 

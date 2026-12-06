@@ -3,7 +3,7 @@ import type { ReactElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import type { PermissionUpdate } from '@just-apps/claude-code'
 import { fromTranscript, initialSession, type Pending, reduce, type SessionModel } from '@just-apps/claude-code'
-import { PendingPrompt, SessionTranscript, WorkItems } from './transcript-view'
+import { PendingPrompt, promptStates, SessionTranscript, WorkItems } from './transcript-view'
 
 const lines = (name: string) =>
   Bun.file(Bun.fileURLToPath(import.meta.resolve(`@just-apps/claude-code/fixtures/${name}`))).text().then(t => t.split('\n').filter(Boolean))
@@ -197,4 +197,29 @@ describe('PendingPrompt', () => {
     expect(out).toContain('One · 1/2')
     expect(out).not.toContain('Second?')
   })
+})
+
+test('prompt actions: what can rewind, edit or fork, as Claude Code resumes only after the last compaction', () => {
+  const user = (id: string) => ({ kind: 'user' as const, id, text: id, attachments: [] })
+  const text = (id: string) => ({ kind: 'text' as const, id, text: id })
+  const items = [user('u1'), text('t1'), user('u2'), text('t2'), user('c'), { kind: 'compact' as const, id: 'b', summary: 's' }, user('u3'), text('t3')]
+  const states = [...promptStates(items).values()]
+  const before = 'Before the last compaction: Claude Code can’t resume there'
+  expect(states).toEqual([
+    { index: 0, first: true, edit: undefined, rewind: before, fork: before },
+    { index: 1, first: false, edit: before, rewind: before, fork: before },
+    // The compaction ends the /compact turn: it can be rewound to and forked from, not edited.
+    { index: 2, first: false, edit: before, rewind: undefined, fork: undefined },
+    { index: 3, first: false, edit: undefined, rewind: 'This is the latest turn', fork: undefined },
+  ])
+})
+
+test('a user turn carries its actions and an id the outline scrolls to', () => {
+  const model = { ...initialSession, status: 'idle' as const, turns: [{ kind: 'user' as const, id: 'u1', text: 'go', attachments: [] }, { kind: 'text' as const, id: 't', text: 'ok' }] }
+  const actions = { blocked: 'Stop the reply first', onEdit: () => {}, onRewind: () => {}, onFork: () => {} }
+  const markup = renderToStaticMarkup(<SessionTranscript model={model} actions={actions} />)
+  expect(markup).toContain('id="prompt-u1"')
+  for (const label of ['Edit, as a new chat', 'Rewind to here', 'Fork from here']) expect(markup).toContain(`aria-label="${label}"`)
+  expect(markup).toContain('aria-disabled="true"')
+  expect(html(model)).not.toContain('Rewind to here')
 })

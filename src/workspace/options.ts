@@ -86,6 +86,14 @@ export const SHORTCUTS: ShortcutGroup[] = [
     ],
   },
   {
+    label: 'Transcript',
+    shortcuts: [
+      { label: 'Your prompt before', keys: ['⌥↑'], keywords: ['previous', 'jump', 'message'] },
+      { label: 'Your prompt after, or the latest turn', keys: ['⌥↓'], keywords: ['next', 'jump', 'message'] },
+      { label: 'Stop editing a message', keys: ['Esc'], keywords: ['edit', 'cancel'] },
+    ],
+  },
+  {
     label: 'Prompts',
     shortcuts: [
       { label: 'Allow once', keys: ['↩'] },

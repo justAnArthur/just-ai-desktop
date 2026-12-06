@@ -1,5 +1,5 @@
 import { useCommand, useHost, useStore } from '@just-apps/app-kit'
-import { Button, DesktopShell, DropdownContent, DropdownMenu, DropdownTrigger, Input, MenuItem, Toast, toast } from '@justanarthur/modo-ui'
+import { AlertDialog, Button, Checkbox, DesktopShell, DropdownContent, DropdownMenu, DropdownTrigger, Input, MenuItem, Toast, toast } from '@justanarthur/modo-ui'
 import type { Command, InboxAction, InboxItem, PaletteItem, Profile, Project, Session, SessionGroup } from '@justanarthur/modo-ui-ai'
 import Composer from '@justanarthur/modo-ui-ai/blocks/conversation/composer'
 import FailureState, { type FailureKind } from '@justanarthur/modo-ui-ai/blocks/conversation/failure-states'
@@ -8,9 +8,9 @@ import ShortcutsSheet from '@justanarthur/modo-ui-ai/blocks/dialogs/shortcuts-sh
 import SessionSidebar from '@justanarthur/modo-ui-ai/blocks/sessions/session-sidebar'
 import { useIcon } from '@justanarthur/modo-ui-ai/lib/icons'
 import { duration } from '@justanarthur/modo-ui-ai/lib/pace'
-import { memo, useEffect, useMemo, useState } from 'react'
+import { memo, useEffect, useMemo, useRef, useState } from 'react'
 import { allow, deny, notInstalled, setModel, setPermissionMode } from '@just-apps/claude-code'
-import { initialSession, type SessionModel } from '@just-apps/claude-code'
+import { initialSession, type SessionModel, type UserItem } from '@just-apps/claude-code'
 import type { Attached } from '../attachments'
 import { plural } from '../panes'
 import { ago, basename, type Entry, groupSessions, inboxOf, projectsOf, statusOf } from '../sessions'
@@ -25,7 +25,7 @@ import { ProfilesView } from './profiles-view'
 import { PANE_TABS, type PaneTab, SessionPane } from './side-pane'
 import { SignInDialog, type SignInTarget } from './sign-in'
 import { useSame, useStable } from './stable'
-import { PendingPrompt, SessionTranscript } from './transcript-view'
+import { type PromptActions, type PromptState, PendingPrompt, SessionTranscript } from './transcript-view'
 
 /** The palette's row for forking the session shown. */
 const FORK_CHAT: Command = { name: 'Fork chat', description: 'A copy of this conversation, as a new session', kind: 'command' }
@@ -103,6 +103,8 @@ interface SessionComposerProps {
   context: number
   history: string[]
   busy: boolean
+  /** The draft it opens with: an edited message's text. */
+  defaultValue?: string
   actions: {
     onRunChange: (patch: Partial<Run>) => void
     onStop: () => void
@@ -181,9 +183,47 @@ function forkChat(sessions: Sessions, id: string, index?: number) {
     .catch(error => toast.error({ title: 'Couldn’t fork the chat', description: String(error) }))
 }
 
-/** What waits on the next message, over the composer: the rewind (with Undo) or the fork it starts. */
-function HeldNotice({ held, onUndo }: { held?: Held; onUndo: () => void }) {
+/** A message being edited in the composer. */
+interface Editing {
+  id: string
+  /** The edited turn's item id. */
+  item: string
+  index: number
+  first: boolean
+  text: string
+  /** Whether its files can come back to how they were when it was sent: unknown until the transcript is read. */
+  files?: boolean
+  restore: boolean
+  /** Mounts the composer afresh with its text. */
+  key: number
+}
+
+/** Rewinding to a prompt's turn, waiting on the confirm. */
+interface Rewinding {
+  id: string
+  index: number
+  later: number
+  files?: boolean
+  restore: boolean
+}
+
+/** What waits on the next message, over the composer: the edit, the rewind (with Undo) or the fork it starts. */
+function HeldNotice({ edit, later, held, onEditChange, onUndo }: { edit?: Editing; later: number; held?: Held; onEditChange: (edit?: Editing) => void; onUndo: () => void }) {
   const row = 'flex min-h-7 items-center gap-3 text-caption text-muted-foreground'
+  if (edit)
+    return (
+      <div className={row}>
+        <span className="min-w-0 flex-1">
+          {edit.first
+            ? 'Editing your first message: it sends as a new chat, and this one stays.'
+            : `Editing your message: sending drops it${later ? ` and the ${plural(later, 'turn')} after it` : ''}.${edit.files === false ? ' Files stay as they are.' : ''}`}
+        </span>
+        {edit.files && <Checkbox label="Also restore edited files (new ones stay)" checked={edit.restore} onCheckedChange={restore => onEditChange({ ...edit, restore })} />}
+        <Button variant="ghost" size="compact" onClick={() => onEditChange(undefined)}>
+          Cancel
+        </Button>
+      </div>
+    )
   if (held?.kind === 'rewound')
     return (
       <div className={row}>
@@ -241,7 +281,12 @@ function SessionView({ sessions, entry, profile, model, exit, run, onRunChange, 
     onStop: () => sessions.interrupt(id),
     onSend: async (text: string, files: File[]) => {
       const attachments = await attach(text, files, setSkipped)
-      if (attachments) await sessions.send(id, text, flagsOf(run), attachments)
+      if (!attachments) return
+      if (!edit) return sessions.send(id, text, flagsOf(run), attachments)
+      setEditing(undefined)
+      await sessions
+        .edit(id, edit.index, text, flagsOf(run), attachments, edit.restore)
+        .catch(error => toast.error({ title: 'Couldn’t send the edit', description: String(error) }))
     },
     onCompact: () => sessions.send(id, '/compact', flagsOf(run)),
     onProfileChange: (profileId: string) => {
@@ -274,7 +319,55 @@ function SessionView({ sessions, entry, profile, model, exit, run, onRunChange, 
   // Kept while unchanged: the composer is memoized, and a new list each render would re-render it with every line.
   const profiles = useSame(sessions.profiles, (a, b) => JSON.stringify(a) === JSON.stringify(b))
 
+  const [editing, setEditing] = useState<Editing>()
+  const edit = editing?.id === id ? editing : undefined
+  const [rewinding, setRewinding] = useState<Rewinding>()
+  const rewind = rewinding?.id === id ? rewinding : undefined
   const held = sessions.heldOf(id)
+  const prompts = model.turns.filter(t => t.kind === 'user').length
+  const blocked = blockedOf(busy)
+  const promptHandlers = useStable({
+    onEdit: (item: UserItem, state: PromptState) => {
+      const next: Editing = { id, item: item.id, index: state.index, first: state.first, text: item.text, restore: false, key: Date.now() }
+      setEditing(next)
+      if (state.first) return
+      sessions
+        .canRestore(id, state.index, false)
+        .then(files => setEditing(e => (e?.key === next.key ? { ...e, files } : e)))
+        .catch(error => console.error('[sessions] checkpoints:', error))
+    },
+    onRewind: (state: PromptState) => {
+      setRewinding({ id, index: state.index, later: prompts - state.index - 1, restore: false })
+      sessions
+        .canRestore(id, state.index, true)
+        .then(files => setRewinding(r => (r?.id === id && r.index === state.index ? { ...r, files } : r)))
+        .catch(error => console.error('[sessions] checkpoints:', error))
+    },
+    onFork: (state: PromptState) => forkChat(sessions, id, state.index),
+  })
+  const promptActions = useMemo<PromptActions>(() => ({ blocked, editing: edit?.item, ...promptHandlers }), [blocked, edit?.item, promptHandlers])
+
+  // The edited text opens with the caret at its end, ready to change.
+  const bottom = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    if (!edit) return
+    const frame = requestAnimationFrame(() => {
+      const draft = bottom.current?.querySelector('textarea')
+      draft?.focus()
+      draft?.setSelectionRange(draft.value.length, draft.value.length)
+    })
+    return () => cancelAnimationFrame(frame)
+  }, [edit?.key])
+
+  // Escape drops the edit, unless the composer or a menu over it takes the key.
+  useEffect(() => {
+    if (!edit) return
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !event.defaultPrevented && !document.querySelector('[role="dialog"], [role="menu"]')) setEditing(undefined)
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [edit?.key])
 
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
@@ -298,6 +391,7 @@ function SessionView({ sessions, entry, profile, model, exit, run, onRunChange, 
       <SessionTranscript
         key={id}
         model={model}
+        actions={promptActions}
         footer={
           pending && (
             <>
@@ -309,16 +403,20 @@ function SessionView({ sessions, entry, profile, model, exit, run, onRunChange, 
           )
         }
       />
-      <div className="mx-auto flex w-full max-w-3xl flex-col gap-2 px-6 pb-4">
+      <div ref={bottom} className="mx-auto flex w-full max-w-3xl flex-col gap-2 px-6 pb-4">
         <Skipped reasons={skipped} />
         {model.refused && <p className="m-0 text-caption text-destructive">Claude Code refused: {model.refused}</p>}
         {turnError && <p className="m-0 line-clamp-3 text-caption text-destructive">The turn failed: {turnError}</p>}
         <HeldNotice
+          edit={edit}
+          later={edit ? prompts - edit.index - 1 : 0}
           held={held}
+          onEditChange={setEditing}
           onUndo={() => sessions.unrewind(id).catch(error => toast.error({ title: 'Couldn’t undo the rewind', description: String(error) }))}
         />
         <SessionComposer
-          key={id}
+          key={`${id}:${edit?.key ?? 0}`}
+          defaultValue={edit?.text}
           cwd={entry.cwd}
           branch={entry.gitBranch}
           profile={profile}
@@ -334,6 +432,36 @@ function SessionView({ sessions, entry, profile, model, exit, run, onRunChange, 
           actions={actions}
         />
       </div>
+      <AlertDialog open={Boolean(rewind)} onOpenChange={open => !open && setRewinding(undefined)}>
+        <AlertDialog.Content>
+          <AlertDialog.Header>
+            <AlertDialog.Title>Rewind to this turn?</AlertDialog.Title>
+            <AlertDialog.Description>
+              {`${rewind?.later === 1 ? 'The turn after it leaves' : `The ${rewind?.later} turns after it leave`} this chat, and your next message continues from here. Until you send it, Undo brings ${rewind?.later === 1 ? 'it' : 'them'} back${rewind?.restore ? ', but not the files' : ''}.`}
+            </AlertDialog.Description>
+          </AlertDialog.Header>
+          {rewind?.files ? (
+            <Checkbox
+              label="Also put edited files back as they were after this turn; files created since stay"
+              checked={rewind.restore}
+              onCheckedChange={restore => setRewinding({ ...rewind, restore })}
+            />
+          ) : (
+            <p className="m-0 text-caption text-muted-foreground">
+              {rewind?.files === false ? 'Files stay as they are: Claude Code kept no checkpoint of them for this point.' : 'Looking for file checkpoints…'}
+            </p>
+          )}
+          <AlertDialog.Footer>
+            <AlertDialog.Cancel>Cancel</AlertDialog.Cancel>
+            <AlertDialog.Action
+              onClick={() => rewind && sessions.rewind(id, rewind.index, rewind.restore)}
+              onError={error => toast.error({ title: 'Couldn’t rewind', description: String(error) })}
+            >
+              Rewind
+            </AlertDialog.Action>
+          </AlertDialog.Footer>
+        </AlertDialog.Content>
+      </AlertDialog>
     </div>
   )
 }
